@@ -1,0 +1,19 @@
+[package]
+name = "recon"
+version = "0.1.0"
+edition = "2021"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "chrono", "bigdecimal"] }
+mongodb = "3.2"
+bson = "2.13"
+chrono = "0.4"
+polars = { version = "0.46", features = ["lazy"] }
+anyhow = "1.0"
+futures = "0.3"
+tracing = "0.1"
+bigdecimal = "0.4"
+unicode-normalization = "0.1"
