@@ -13,11 +13,35 @@ use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use strsim::jaro_winkler;
+use regex::Regex;
 
 // Strip accents from a string.
 fn strip_accents(s: &str) -> String {
     s.nfd().filter(|c| !is_combining_mark(*c)).collect()
 }
+
+// Normalize a name by lowercasing and removing punctuation and extra spaces.
+fn normalize_name(name: &str) -> String {
+    // Lowercase the name.
+    let lower = name.to_lowercase();
+
+    // Remove punctuation and extra spaces.
+    let re = Regex::new(r"[.-]").unwrap();
+    let no_punct = re.replace_all(&lower, " ");
+    //Trim and collapse whitespace.
+    no_punct.split_whitespace().collect::<Vec<&str>>().join(" ")
+}
+
+// Returns true if two names are similar enough.
+fn names_match(name1: &str, name2: &str) -> bool {
+    let norm1 = normalize_name(name1);
+    let norm2 = normalize_name(name2);
+    let similarity = jaro_winkler(&norm1, &norm2);
+    // threshold to be adjusted as needed
+    similarity >= 0.9
+}
+
 
 // Hash a string to a u64 value.
 fn hash_string(s: &str) -> u64 {
@@ -124,19 +148,60 @@ async fn fetch_backtest_files(pool: &sqlx::PgPool) -> Result<DataFrame> {
         Column::from(Series::new("checkfp".into(), checkfp)),
         Column::from(Series::new("checked".into(), checked)),
     ])?;
+
     Ok(df)
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    // --- Step 1: Connect to PostgreSQL and get Backtest Files ---
-    let pool = PgPoolOptions::new()
-        .max_connections(5)
-        .connect("postgres://postgres:password@localhost:5432/apollo")
-        .await?;
+async fn follow_up_recon() -> Result<DataFrame>{
+    // For now, we'll grab the CSV file we just wrote and read it back in.
+    // In your actual code, you'd use the DataFrame passed in as an argument.
+    // This is just to skip the previous steps for the sake of development time.
+    let mut df = CsvReadOptions::default()
+        .with_has_header(true)
+        .with_parse_options(CsvParseOptions::default().with_try_parse_dates(true))
+        .try_into_reader_with_file_path(Some("backtest_files.csv".into()))?
+        .finish()?;
 
-    let mut df_backtest_files = fetch_backtest_files(&pool).await?;
+    // Get the player_name column as a Series
+    let player_names = df.column("player_name")?;
+    let dates = df.column("dates")?;
+    let game_time = df.column("game_time")?;
+    
+    // Create a Vec to hold normalized names
+    let mut normalized_names: Vec<String> = Vec::with_capacity(player_names.len());
+    let mut hashed_index: Vec<u64> = Vec::with_capacity(player_names.len());
+    
+    // Loop through each name and normalize it
+    for i in 0..df.height() {
+        let player_name = player_names.get(i).unwrap().to_string();
+        let player_name = player_name.trim_matches('"').to_string();
+        let game_time = game_time.get(i).unwrap().to_string();
+        let dates = dates.get(i).unwrap().to_string();
+        let normalized_name = normalize_name(&player_name);
+        normalized_names.push(normalized_name.clone());
+        hashed_index.push(hash_string(&format!("{}_{}_{}", normalized_name, dates, game_time)));
+    }
+    
+    // Create a new Series from the normalized names
+    let normalized_series = Column::from(Series::new("normalized_name".into(), normalized_names));
+    let hashed_series = Column::from(Series::new("hashed_index".into(), hashed_index));
+    
+    df.hstack_mut(&[normalized_series, hashed_series])?;
+
+    Ok(df)
+}
+
+
+async fn recon_db() -> Result<()> {
+    // --- Step 1: Connect to PostgreSQL and get Backtest Files ---
+    // let pool = PgPoolOptions::new()
+    //    .max_connections(5)
+    //    .connect("postgres://postgres:password@localhost:5432/apollo")
+    //    .await?;
+    // let mut df_backtest_files = fetch_backtest_files(&pool).await?;
     // (fetch_backtest_files builds the DF and also strips accents from player_name.)
+
+    let mut df_backtest_files = follow_up_recon().await?;
 
     // --- Step 2: Connect to MongoDB ---
     let client = Client::with_uri_str("mongodb://localhost:27017").await?;
@@ -216,11 +281,12 @@ async fn main() -> Result<()> {
                             };
 
                             let full_name_raw = player_game.get_document("person")?.get_str("fullName")?;
-                            let full_name = strip_accents(full_name_raw);
+                            let full_name_stripped = strip_accents(full_name_raw);
+                            let full_name = normalize_name(&full_name_stripped);
 
-                            // Check if player exists in our backtest DF.
+                            // Check if player exists in our backtest DF. Using normalized name
                             let lazy_df = df_backtest_files.clone().lazy();
-                            let filtered_df = lazy_df.filter(col("player_name").eq(lit(full_name.clone()))).collect()?;
+                            let filtered_df = lazy_df.filter(col("normalized_name").eq(lit(full_name.clone()))).collect()?;
                             if filtered_df.height() == 0 {
                                 continue;
                             }
@@ -304,9 +370,15 @@ async fn main() -> Result<()> {
 
     // Write the final updated DataFrame to CSV.
     println!("Final DataFrame (first 5 rows):\n{:?}", df_backtest_files.head(Some(5)));
-    let mut file = File::create("backtest_files.csv")?;
+    let mut file = File::create("backtest_files_normalized.csv")?;
     CsvWriter::new(&mut file).finish(&mut df_backtest_files).unwrap();
     
     Ok(())
 }
 
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    recon_db().await?;
+    Ok(())
+}
