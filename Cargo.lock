@@ -2435,6 +2435,7 @@ dependencies = [
  "mongodb",
  "polars",
  "regex",
+ "serde",
  "sqlx",
  "strsim",
  "tokio",
